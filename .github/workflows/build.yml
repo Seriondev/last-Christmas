@@ -1,0 +1,191 @@
+name: Build
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.14.3
+      - name: Tulis semua file project
+        run: |
+          mkdir -p $(dirname settings.gradle)
+          cat > settings.gradle <<'VIZKO_EOF'
+          pluginManagement {
+              repositories {
+                  maven { url = 'https://maven.fabricmc.net/' }
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          rootProject.name = 'vizko-salju'
+          VIZKO_EOF
+          mkdir -p $(dirname gradle.properties)
+          cat > gradle.properties <<'VIZKO_EOF'
+          org.gradle.jvmargs=-Xmx2G
+          minecraft_version=1.21
+          loader_version=0.17.3
+          fabric_version=0.102.0+1.21
+          mod_version=1.0.0
+          VIZKO_EOF
+          mkdir -p $(dirname build.gradle)
+          cat > build.gradle <<'VIZKO_EOF'
+          plugins {
+              id 'fabric-loom' version '1.11-SNAPSHOT'
+          }
+
+          version = project.mod_version
+          group = 'vizko.salju'
+          base { archivesName = 'vizko-salju' }
+
+          repositories {}
+
+          dependencies {
+              minecraft "com.mojang:minecraft:${project.minecraft_version}"
+              mappings loom.officialMojangMappings()
+              modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+              modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
+          }
+
+          processResources {
+              inputs.property "version", project.version
+              filesMatching("fabric.mod.json") { expand "version": project.version }
+          }
+
+          tasks.withType(JavaCompile).configureEach {
+              it.options.release = 21
+          }
+
+          java {
+              sourceCompatibility = JavaVersion.VERSION_21
+              targetCompatibility = JavaVersion.VERSION_21
+          }
+          VIZKO_EOF
+          mkdir -p $(dirname src/main/resources/fabric.mod.json)
+          cat > src/main/resources/fabric.mod.json <<'VIZKO_EOF'
+          {
+            "schemaVersion": 1,
+            "id": "vizko_salju",
+            "version": "${version}",
+            "name": "Vizko Salju",
+            "description": "Lapisan salju tipis di atas block terbuka, hilang saat dilewati seperti jejak. /salju untuk on/off.",
+            "authors": ["Vizko Vico"],
+            "license": "MIT",
+            "environment": "*",
+            "entrypoints": {
+              "main": ["vizko.salju.VizkoSalju"]
+            },
+            "depends": {
+              "fabricloader": ">=0.17.3",
+              "minecraft": "~1.21",
+              "java": ">=21",
+              "fabric-api": "*"
+            }
+          }
+          VIZKO_EOF
+          mkdir -p $(dirname src/main/java/vizko/salju/VizkoSalju.java)
+          cat > src/main/java/vizko/salju/VizkoSalju.java <<'VIZKO_EOF'
+          package vizko.salju;
+
+          import net.fabricmc.api.ModInitializer;
+          import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
+          import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
+          import net.minecraft.commands.Commands;
+          import net.minecraft.core.BlockPos;
+          import net.minecraft.network.chat.Component;
+          import net.minecraft.server.level.ServerLevel;
+          import net.minecraft.server.level.ServerPlayer;
+          import net.minecraft.util.Mth;
+          import net.minecraft.util.RandomSource;
+          import net.minecraft.world.level.Level;
+          import net.minecraft.world.level.block.Block;
+          import net.minecraft.world.level.block.Blocks;
+          import net.minecraft.world.level.block.SnowLayerBlock;
+          import net.minecraft.world.level.block.state.BlockState;
+          import net.minecraft.world.level.levelgen.Heightmap;
+          import net.minecraft.world.phys.AABB;
+
+          public class VizkoSalju implements ModInitializer {
+
+              private static boolean enabled = true;
+
+              private static final int RADIUS = 16;           // jarak salju muncul dari pemain
+              private static final int TRIES_PER_PASS = 24;   // percobaan tiap 2 tick (ringan buat HP)
+              private static final double SAFE_DIST_SQ = 6.25; // area dekat pemain tidak disalju, biar jejak kelihatan
+
+              @Override
+              public void onInitialize() {
+                  CommandRegistrationCallback.EVENT.register((dispatcher, registryAccess, environment) ->
+                      dispatcher.register(Commands.literal("salju").executes(ctx -> {
+                          enabled = !enabled;
+                          String msg = enabled ? "Salju natal: ON" : "Salju natal: OFF";
+                          ctx.getSource().sendSuccess(() -> Component.literal(msg), false);
+                          return 1;
+                      }))
+                  );
+
+                  ServerTickEvents.END_WORLD_TICK.register(level -> {
+                      if (!enabled || level.dimension() != Level.OVERWORLD) return;
+                      for (ServerPlayer player : level.players()) {
+                          clearTrail(level, player);
+                          if ((level.getGameTime() & 1L) == 0L) spawnSnow(level, player);
+                      }
+                  });
+              }
+
+              /** Hapus salju tipis di bawah kaki pemain. */
+              private static void clearTrail(ServerLevel level, ServerPlayer player) {
+                  if (!player.onGround()) return;
+                  AABB box = player.getBoundingBox();
+                  int y = Mth.floor(player.getY());
+                  for (int x = Mth.floor(box.minX); x <= Mth.floor(box.maxX); x++) {
+                      for (int z = Mth.floor(box.minZ); z <= Mth.floor(box.maxZ); z++) {
+                          BlockPos pos = new BlockPos(x, y, z);
+                          BlockState state = level.getBlockState(pos);
+                          if (state.is(Blocks.SNOW) && state.getValue(SnowLayerBlock.LAYERS) == 1) {
+                              level.setBlock(pos, Blocks.AIR.defaultBlockState(), Block.UPDATE_ALL);
+                          }
+                      }
+                  }
+              }
+
+              /** Taruh lapisan salju 1 layer di block yang terkena langit, di sekitar pemain. */
+              private static void spawnSnow(ServerLevel level, ServerPlayer player) {
+                  RandomSource random = level.random;
+                  BlockState snow = Blocks.SNOW.defaultBlockState();
+                  int px = player.getBlockX();
+                  int pz = player.getBlockZ();
+
+                  for (int i = 0; i < TRIES_PER_PASS; i++) {
+                      int dx = random.nextInt(RADIUS * 2 + 1) - RADIUS;
+                      int dz = random.nextInt(RADIUS * 2 + 1) - RADIUS;
+                      if (dx * dx + dz * dz < SAFE_DIST_SQ) continue;
+
+                      int x = px + dx;
+                      int z = pz + dz;
+                      if (!level.hasChunkAt(new BlockPos(x, 0, z))) continue;
+
+                      BlockPos pos = level.getHeightmapPos(Heightmap.Types.MOTION_BLOCKING, new BlockPos(x, 0, z));
+                      if (!level.getBlockState(pos).isAir()) continue;
+                      if (!level.canSeeSky(pos)) continue;
+                      if (!snow.canSurvive(level, pos)) continue;
+
+                      level.setBlock(pos, snow, Block.UPDATE_ALL);
+                  }
+              }
+          }
+          VIZKO_EOF
+      - run: gradle build --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vizko-salju
+          path: build/libs/vizko-salju-*[0-9].jar
